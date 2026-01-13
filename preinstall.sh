@@ -6,6 +6,9 @@ update-kernel
 
 apt-get install system-config-printer 1c-preinstall 1c-preinstall-full htop fonts-ttf-ms nano x11vnc java-21-openjdk
 
+#codescanner
+apt-get install barcode GraphicsMagick GraphicsMagick-ImageMagick-compat
+
 #zenity evince libenchant-2.so.2 -y
 
 #vnc
