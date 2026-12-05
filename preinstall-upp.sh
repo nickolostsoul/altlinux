@@ -742,9 +742,11 @@ rpm_rank() {
 }
 
 want_platform_rpm() {
+    # Толстый клиент 8.3.27 зависит от пакета server, даже если служба сервера не нужна.
+    # ws и хранилище конфигурации ставятся только в режиме «клиент и сервер».
     local b="${1,,}"
     if [[ "$INSTALL_MODE" == "client" ]]; then
-        [[ "$b" == *server* || "$b" == *-ws-* || "$b" == *_ws_* || "$b" == *ws-* || "$b" == *crs* ]] && return 1
+        [[ "$b" == *ws* || "$b" == *crs* ]] && return 1
     fi
     return 0
 }
@@ -775,14 +777,19 @@ install_platform_rpms() {
     )
     log "Установка RPM ($(printf '%s\n' "${ordered[@]}" | wc -l) шт.)"
     printf '  %s\n' "${ordered[@]}" >>"$LOG"
+    if [[ "$INSTALL_MODE" == "client" ]]; then
+        warn "Пакет толстого клиента требует 1c-enterprise-server, поэтому пакет сервера ставится тоже. Служба сервера не включается"
+    fi
+    # --replacefiles: толстый и тонкий клиент кладут одни и те же иконки.
+    # --nodeps: библиотеки вроде libicu.so.46 лежат внутри /opt/1cv8, а не в системе.
     set +e
-    rpm -Uvh "${ordered[@]}" >>"$LOG" 2>&1
+    rpm -Uvh --replacefiles "${ordered[@]}" >>"$LOG" 2>&1
     rc=$?
     set -e
     if (( rc != 0 )); then
-        warn "rpm -Uvh завершился с кодом $rc, повтор с --nodeps (имена зависимостей 1С рассчитаны на RHEL)"
+        warn "rpm --replacefiles завершился с кодом $rc, повтор с --nodeps"
         set +e
-        rpm -Uvh --nodeps "${ordered[@]}" >>"$LOG" 2>&1
+        rpm -Uvh --replacefiles --nodeps "${ordered[@]}" >>"$LOG" 2>&1
         rc=$?
         set -e
     fi
@@ -794,12 +801,14 @@ install_platform_rpms() {
         warn "RPM установлены, но каталог /opt/1cv8/x86_64 не появился"
     fi
     ok "Платформа $PLATFORM_VER установлена из RPM ($INSTALL_MODE)"
+    local unit
+    unit="$(systemctl list-unit-files 'srv1cv8*.service' --no-legend 2>/dev/null | awk '{print $1}' | head -n1 || true)"
     if [[ "$INSTALL_MODE" == "client+server" ]]; then
-        local unit
-        unit="$(systemctl list-unit-files 'srv1cv8*.service' --no-legend 2>/dev/null | awk '{print $1}' | head -n1 || true)"
         if [[ -n "$unit" ]]; then
             systemctl enable --now "$unit" >>"$LOG" 2>&1 || warn "Не удалось включить $unit"
         fi
+    elif [[ -n "$unit" ]]; then
+        systemctl disable --now "$unit" >>"$LOG" 2>&1 || true
     fi
     return 0
 }
