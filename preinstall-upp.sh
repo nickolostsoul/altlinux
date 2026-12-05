@@ -518,39 +518,48 @@ download_file() {
 }
 
 pick_platform_path() {
-    # stdin: paths. prints one path. Uses INSTALL_MODE.
-    local path lower picked=""
+    # На ALT нужен setup-full-*.run. С 8.3.27 он лежит в deb64_ВЕРСИЯ.zip,
+    # а не в client_*.deb64.tar.gz (это набор .deb и на ALT не ставится).
+    local path lower base best="" best_score=0 score
     while IFS= read -r path; do
         [[ -z "$path" ]] && continue
         lower="${path,,}"
-        [[ "$lower" != *.tar.gz ]] && continue
-        [[ "$lower" != *deb64* ]] && continue
-        if [[ "$INSTALL_MODE" == "client" ]]; then
-            [[ "$lower" == *client* ]] || continue
-        else
-            [[ "$lower" == *client* ]] && continue
+        base="${lower##*\\}"
+        base="${base##*/}"
+        case "$base" in
+            *.zip|*.tar.gz|*.tgz) ;;
+            *) continue ;;
+        esac
+        case "$base" in
+            *arm*|*e2k*|*macos*|*windows*|*thin*|*demo*|*checksum*|*addin*|*collation*) continue ;;
+        esac
+        score=0
+        if [[ "$base" == deb64_*.zip || "$base" == deb64_*.tar.gz || "$base" == deb64.zip || "$base" == deb64.tar.gz ]]; then
+            score=100
+        elif [[ "$base" == client_*.deb64.zip || "$base" == client_*.deb64.tar.gz || "$base" == client.deb64.tar.gz || "$base" == client.deb64.zip ]]; then
+            score=40
+        elif [[ "$base" == rpm64_*.zip || "$base" == rpm64_*.tar.gz || "$base" == rpm64.zip || "$base" == rpm64.tar.gz ]]; then
+            score=20
         fi
-        picked="$path"
-        break
+        if (( score > best_score )); then
+            best_score=$score
+            best="$path"
+        fi
     done
-    printf '%s' "$picked"
+    printf '%s' "$best"
 }
 
-fallback_platform_path() {
+fallback_platform_paths() {
     local ver_u="${PLATFORM_VER//./_}"
-    if version_ge "$PLATFORM_VER" "$PLATFORM_NAME_CUTOVER"; then
-        if [[ "$INSTALL_MODE" == "client" ]]; then
-            printf 'Platform\\%s\\client_%s.deb64.tar.gz' "$ver_u" "$ver_u"
-        else
-            printf 'Platform\\%s\\deb64_%s.tar.gz' "$ver_u" "$ver_u"
-        fi
-    else
-        if [[ "$INSTALL_MODE" == "client" ]]; then
-            printf 'Platform\\%s\\client.deb64.tar.gz' "$ver_u"
-        else
-            printf 'Platform\\%s\\deb64.tar.gz' "$ver_u"
-        fi
-    fi
+    printf '%s\n' \
+        "Platform\\${ver_u}\\deb64_${ver_u}.zip" \
+        "Platform\\${ver_u}\\deb64_${ver_u}.tar.gz" \
+        "Platform\\${ver_u}\\deb64.zip" \
+        "Platform\\${ver_u}\\deb64.tar.gz" \
+        "Platform\\${ver_u}\\rpm64_${ver_u}.zip" \
+        "Platform\\${ver_u}\\client_${ver_u}.deb64.zip" \
+        "Platform\\${ver_u}\\client_${ver_u}.deb64.tar.gz" \
+        "Platform\\${ver_u}\\client.deb64.tar.gz"
 }
 
 pick_upp_path() {
@@ -571,9 +580,10 @@ pick_upp_path() {
         fi
     done
     if [[ "$UPP_KIND" == "update" ]]; then
-        printf '%s' "${update:-$other}"
+        printf '%s' "${update:-${full:-$other}}"
     else
-        printf '%s' "${full:-$other}"
+        # Свежие релизы УПП часто публикуют только updsetup, без полного setup1c.
+        printf '%s' "${full:-${update:-$other}}"
     fi
 }
 
@@ -661,21 +671,33 @@ install_platform_run() {
 
 install_platform() {
     log "---- Платформа $PLATFORM_VER"
-    local paths path url dest extract
+    local paths path url dest extract candidates=() seen="|" c
     paths="$(fetch_version_paths "$PLATFORM_NICK" "$PLATFORM_VER" || true)"
     path="$(printf '%s\n' "$paths" | pick_platform_path)"
-    if [[ -z "$path" ]]; then
-        path="$(fallback_platform_path)"
-        warn "Имя архива платформы не найдено на странице версии, пробую $path"
-    else
-        log "Архив платформы: $path"
-    fi
-    url="$(resolve_download_url "$PLATFORM_NICK" "$PLATFORM_VER" "$path")"
+    [[ -n "$path" ]] && candidates+=("$path")
+    while IFS= read -r path; do
+        [[ -n "$path" ]] && candidates+=("$path")
+    done < <(fallback_platform_paths)
+
+    path=""
+    url=""
+    for c in "${candidates[@]}"; do
+        [[ "$seen" == *"|$c|"* ]] && continue
+        seen+="$c|"
+        url="$(resolve_download_url "$PLATFORM_NICK" "$PLATFORM_VER" "$c")"
+        if [[ -n "$url" ]]; then
+            path="$c"
+            break
+        fi
+        log "Нет ссылки на $c"
+        url=""
+    done
     if [[ -z "$url" ]]; then
         fail "Нет ссылки на архив платформы $PLATFORM_VER (проверьте версию и подписку ИТС)"
         printf '%s\n' "$paths" >>"$LOG"
         return 1
     fi
+    log "Архив платформы: $path"
     dest="$DIST/platform-$(basename "${path//\\//}")"
     if [[ -s "$dest" ]]; then
         log "Уже скачан: $dest"
@@ -691,7 +713,62 @@ install_platform() {
         fail "Не удалось распаковать $dest"
         return 1
     fi
+    if ! find "$extract" -type f -name 'setup*.run' | grep -q .; then
+        log "setup.run на первом уровне нет, распаковываю вложенные архивы"
+        local inner
+        while IFS= read -r inner; do
+            archive_extract "$inner" "$extract" >>"$LOG" 2>&1 || true
+        done < <(find "$extract" -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' \))
+    fi
     install_platform_run "$extract"
+}
+
+ensure_alt_pkg() {
+    # apt 0.5 на p10 иногда молча пропускает 1c-preinstall* (в транзакции 0 пакетов).
+    local pkg="$1" fn url base
+    if rpm -q "$pkg" >/dev/null 2>&1; then
+        ok "$pkg уже установлен"
+        return 0
+    fi
+    apt-get install -y "$pkg" >>"$LOG" 2>&1 || true
+    if rpm -q "$pkg" >/dev/null 2>&1; then
+        ok "$pkg установлен"
+        return 0
+    fi
+    fn="$(apt-cache show "$pkg" 2>/dev/null | awk '/^Filename:/{print $2; exit}')"
+    if [[ -z "$fn" ]]; then
+        fail "Пакет $pkg не найден в репозитории ALT"
+        return 1
+    fi
+    local dep token
+    dep="$(apt-cache show "$pkg" 2>/dev/null | awk -F': ' '/^Depends:/{print $2; exit}')"
+    if [[ -n "$dep" ]]; then
+        local deps=()
+        for token in ${dep//,/}; do
+            case "$token" in
+                rpmlib*|/*|*\(*|*=*) continue ;;
+            esac
+            deps+=("$token")
+        done
+        if ((${#deps[@]})); then
+            apt-get install -y "${deps[@]}" >>"$LOG" 2>&1 || true
+        fi
+    fi
+    base="http://ftp.altlinux.org/pub/distributions/ALTLinux/p10/branch"
+    for url in \
+        "$base/noarch/RPMS.classic/$fn" \
+        "$base/x86_64/RPMS.classic/$fn" \
+        "$base/x86_64-i586/RPMS.classic/$fn"
+    do
+        if curl --fail --location --retry 2 --silent --show-error -o "/tmp/$fn" "$url" >>"$LOG" 2>&1; then
+            if rpm -Uvh "/tmp/$fn" >>"$LOG" 2>&1; then
+                ok "$pkg установлен из RPM ($fn)"
+                return 0
+            fi
+        fi
+    done
+    fail "Не удалось установить $pkg"
+    return 1
 }
 
 register_templates_dir() {
@@ -725,6 +802,13 @@ install_upp_templates() {
         return 1
     fi
     log "Архив УПП: $path"
+    case "${path,,}" in
+        *updsetup*|*update*|*_upd*)
+            if [[ "$UPP_KIND" == "full" ]]; then
+                warn "Полного дистрибутива УПП $UPP_VER на releases.1c.ru нет, скачивается обновление. Новую базу из cfu создать нельзя"
+            fi
+            ;;
+    esac
     url="$(resolve_download_url "$UPP_NICK" "$UPP_VER" "$path")"
     if [[ -z "$url" ]]; then
         fail "Нет ссылки на дистрибутив УПП $UPP_VER"
@@ -906,12 +990,14 @@ main() {
         fi
     fi
 
-    if run_logged "Зависимости 1С и программы скачивания" \
-        apt-get install -y 1c-preinstall-full curl ca-certificates tar gzip unzip; then
+    if run_logged "Программы скачивания" \
+        apt-get install -y curl ca-certificates tar gzip unzip; then
         :
     else
-        warn "1c-preinstall-full или базовые утилиты не установились. Проверьте репозиторий ALT"
+        warn "curl/tar/unzip не установились"
     fi
+    ensure_alt_pkg 1c-preinstall || true
+    ensure_alt_pkg 1c-preinstall-full || true
     run_logged "VNC и chrony" apt-get install -y x11vnc chrony || true
     if apt-get install -y system-config-printer htop nano \
         barcode GraphicsMagick GraphicsMagick-ImageMagick-compat >>"$LOG" 2>&1; then
