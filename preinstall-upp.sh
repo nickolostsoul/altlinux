@@ -517,49 +517,93 @@ download_file() {
         -o "$dest" "$url" >/dev/tty
 }
 
-pick_platform_path() {
-    # На ALT нужен setup-full-*.run. С 8.3.27 он лежит в deb64_ВЕРСИЯ.zip,
-    # а не в client_*.deb64.tar.gz (это набор .deb и на ALT не ставится).
-    local path lower base best="" best_score=0 score
+platform_pkg_kind() {
+    # ALT и другие RPM-системы. С 8.3.27 в deb64_*.zip лежат .deb без setup.run.
+    if [[ -f /etc/altlinux-release ]]; then
+        printf 'rpm'
+    elif [[ -f /etc/debian_version ]]; then
+        printf 'deb'
+    elif command -v rpm >/dev/null 2>&1; then
+        printf 'rpm'
+    else
+        printf 'deb'
+    fi
+}
+
+archive_base() {
+    local lower="${1,,}"
+    lower="${lower##*\\}"
+    lower="${lower##*/}"
+    printf '%s' "$lower"
+}
+
+is_platform_archive() {
+    case "$(archive_base "$1")" in
+        *.zip|*.tar.gz|*.tgz) ;;
+        *) return 1 ;;
+    esac
+    case "$(archive_base "$1")" in
+        *arm*|*e2k*|*macos*|*windows*|*demo*|*checksum*|*addin*|*collation*) return 1 ;;
+    esac
+    return 0
+}
+
+select_platform_paths() {
+    # Печатает один или несколько путей: сервер, толстый клиент, тонкий клиент.
+    local kind path base server="" client="" thin="" legacy=""
+    kind="$(platform_pkg_kind)"
     while IFS= read -r path; do
         [[ -z "$path" ]] && continue
-        lower="${path,,}"
-        base="${lower##*\\}"
-        base="${base##*/}"
-        case "$base" in
-            *.zip|*.tar.gz|*.tgz) ;;
-            *) continue ;;
-        esac
-        case "$base" in
-            *arm*|*e2k*|*macos*|*windows*|*thin*|*demo*|*checksum*|*addin*|*collation*) continue ;;
-        esac
-        score=0
-        if [[ "$base" == deb64_*.zip || "$base" == deb64_*.tar.gz || "$base" == deb64.zip || "$base" == deb64.tar.gz ]]; then
-            score=100
-        elif [[ "$base" == client_*.deb64.zip || "$base" == client_*.deb64.tar.gz || "$base" == client.deb64.tar.gz || "$base" == client.deb64.zip ]]; then
-            score=40
-        elif [[ "$base" == rpm64_*.zip || "$base" == rpm64_*.tar.gz || "$base" == rpm64.zip || "$base" == rpm64.tar.gz ]]; then
-            score=20
-        fi
-        if (( score > best_score )); then
-            best_score=$score
-            best="$path"
+        is_platform_archive "$path" || continue
+        base="$(archive_base "$path")"
+        if [[ "$kind" == "rpm" ]]; then
+            case "$base" in
+                rpm64_*.zip|rpm64_*.tar.gz|rpm64.zip|rpm64.tar.gz) server="$path" ;;
+                client_*.rpm64.zip|client_*.rpm64.tar.gz|client.rpm64.zip|client.rpm64.tar.gz) client="$path" ;;
+                thin.client_*.rpm64.zip|thin.client_*.rpm64.tar.gz|thin.client.rpm64.zip|thin.client.rpm64.tar.gz) thin="$path" ;;
+                deb64_*.tar.gz|deb64.tar.gz) legacy="$path" ;;
+            esac
+        else
+            case "$base" in
+                deb64_*.zip|deb64_*.tar.gz|deb64.zip|deb64.tar.gz) server="$path" ;;
+                client_*.deb64.zip|client_*.deb64.tar.gz|client.deb64.zip|client.deb64.tar.gz) client="$path" ;;
+                thin.client_*.deb64.zip|thin.client_*.deb64.tar.gz|thin.client.deb64.zip|thin.client.deb64.tar.gz) thin="$path" ;;
+            esac
         fi
     done
-    printf '%s' "$best"
+    if [[ -n "$server" || -n "$client" || -n "$thin" ]]; then
+        if [[ "$INSTALL_MODE" != "client" && -n "$server" ]]; then
+            printf '%s\n' "$server"
+        fi
+        [[ -n "$client" ]] && printf '%s\n' "$client"
+        [[ -n "$thin" ]] && printf '%s\n' "$thin"
+        # Клиенту тоже нужен common, он лежит в полном rpm64/deb64.
+        if [[ "$INSTALL_MODE" == "client" && -n "$server" ]]; then
+            printf '%s\n' "$server"
+        fi
+        return 0
+    fi
+    [[ -n "$legacy" ]] && printf '%s\n' "$legacy"
 }
 
 fallback_platform_paths() {
-    local ver_u="${PLATFORM_VER//./_}"
-    printf '%s\n' \
-        "Platform\\${ver_u}\\deb64_${ver_u}.zip" \
-        "Platform\\${ver_u}\\deb64_${ver_u}.tar.gz" \
-        "Platform\\${ver_u}\\deb64.zip" \
-        "Platform\\${ver_u}\\deb64.tar.gz" \
-        "Platform\\${ver_u}\\rpm64_${ver_u}.zip" \
-        "Platform\\${ver_u}\\client_${ver_u}.deb64.zip" \
-        "Platform\\${ver_u}\\client_${ver_u}.deb64.tar.gz" \
-        "Platform\\${ver_u}\\client.deb64.tar.gz"
+    local ver_u="${PLATFORM_VER//./_}" kind
+    kind="$(platform_pkg_kind)"
+    if [[ "$kind" == "rpm" ]]; then
+        printf '%s\n' \
+            "Platform\\${ver_u}\\rpm64_${ver_u}.zip" \
+            "Platform\\${ver_u}\\client_${ver_u}.rpm64.zip" \
+            "Platform\\${ver_u}\\thin.client_${ver_u}.rpm64.zip" \
+            "Platform\\${ver_u}\\deb64_${ver_u}.tar.gz" \
+            "Platform\\${ver_u}\\deb64.tar.gz"
+    else
+        printf '%s\n' \
+            "Platform\\${ver_u}\\deb64_${ver_u}.zip" \
+            "Platform\\${ver_u}\\client_${ver_u}.deb64.zip" \
+            "Platform\\${ver_u}\\thin.client_${ver_u}.deb64.zip" \
+            "Platform\\${ver_u}\\deb64_${ver_u}.tar.gz" \
+            "Platform\\${ver_u}\\deb64.tar.gz"
+    fi
 }
 
 pick_upp_path() {
@@ -623,7 +667,6 @@ install_platform_run() {
         run="$(find "$root" -type f -name 'setup*.run' | head -n1 || true)"
     fi
     if [[ -z "$run" ]]; then
-        fail "В архиве платформы нет setup*.run"
         return 1
     fi
     chmod +x "$run"
@@ -669,58 +712,174 @@ install_platform_run() {
     return 0
 }
 
+rpm_rank() {
+    local b="${1,,}"
+    if [[ "$b" == *common-nls* || "$b" == *common_nls* ]]; then
+        echo 11
+    elif [[ "$b" == *common* ]]; then
+        echo 10
+    elif [[ "$b" == *server-nls* || "$b" == *server_nls* ]]; then
+        echo 21
+    elif [[ "$b" == *server* ]]; then
+        echo 20
+    elif [[ "$b" == *ws-nls* || "$b" == *ws_nls* ]]; then
+        echo 31
+    elif [[ "$b" == *ws* ]]; then
+        echo 30
+    elif [[ "$b" == *thin*nls* ]]; then
+        echo 41
+    elif [[ "$b" == *thin* ]]; then
+        echo 40
+    elif [[ "$b" == *client-nls* || "$b" == *client_nls* ]]; then
+        echo 51
+    elif [[ "$b" == *client* ]]; then
+        echo 50
+    elif [[ "$b" == *crs* ]]; then
+        echo 60
+    else
+        echo 90
+    fi
+}
+
+want_platform_rpm() {
+    local b="${1,,}"
+    if [[ "$INSTALL_MODE" == "client" ]]; then
+        [[ "$b" == *server* || "$b" == *-ws-* || "$b" == *_ws_* || "$b" == *ws-* || "$b" == *crs* ]] && return 1
+    fi
+    return 0
+}
+
+install_platform_rpms() {
+    local root="$1" rpm rank rc
+    local -a files=() chosen=() ordered=()
+    while IFS= read -r rpm; do
+        [[ -n "$rpm" ]] && files+=("$rpm")
+    done < <(find "$root" -type f -name '*.rpm')
+    if ((${#files[@]} == 0)); then
+        return 1
+    fi
+    for rpm in "${files[@]}"; do
+        want_platform_rpm "$rpm" || continue
+        chosen+=("$rpm")
+    done
+    if ((${#chosen[@]} == 0)); then
+        fail "В архивах нет подходящих RPM платформы"
+        return 1
+    fi
+    while IFS= read -r rpm; do
+        [[ -n "$rpm" ]] && ordered+=("$rpm")
+    done < <(
+        for rpm in "${chosen[@]}"; do
+            printf '%s\t%s\n' "$(rpm_rank "$rpm")" "$rpm"
+        done | sort -n | cut -f2-
+    )
+    log "Установка RPM ($(printf '%s\n' "${ordered[@]}" | wc -l) шт.)"
+    printf '  %s\n' "${ordered[@]}" >>"$LOG"
+    set +e
+    rpm -Uvh "${ordered[@]}" >>"$LOG" 2>&1
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+        warn "rpm -Uvh завершился с кодом $rc, повтор с --nodeps (имена зависимостей 1С рассчитаны на RHEL)"
+        set +e
+        rpm -Uvh --nodeps "${ordered[@]}" >>"$LOG" 2>&1
+        rc=$?
+        set -e
+    fi
+    if (( rc != 0 )); then
+        fail "Не удалось установить RPM платформы (код $rc)"
+        return 1
+    fi
+    if [[ ! -d /opt/1cv8/x86_64 ]]; then
+        warn "RPM установлены, но каталог /opt/1cv8/x86_64 не появился"
+    fi
+    ok "Платформа $PLATFORM_VER установлена из RPM ($INSTALL_MODE)"
+    if [[ "$INSTALL_MODE" == "client+server" ]]; then
+        local unit
+        unit="$(systemctl list-unit-files 'srv1cv8*.service' --no-legend 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+        if [[ -n "$unit" ]]; then
+            systemctl enable --now "$unit" >>"$LOG" 2>&1 || warn "Не удалось включить $unit"
+        fi
+    fi
+    return 0
+}
+
 install_platform() {
-    log "---- Платформа $PLATFORM_VER"
-    local paths path url dest extract candidates=() seen="|" c
+    log "---- Платформа $PLATFORM_VER ($(platform_pkg_kind))"
+    local paths path url dest extract candidates=() seen="|" c downloaded=0
     paths="$(fetch_version_paths "$PLATFORM_NICK" "$PLATFORM_VER" || true)"
-    path="$(printf '%s\n' "$paths" | pick_platform_path)"
-    [[ -n "$path" ]] && candidates+=("$path")
     while IFS= read -r path; do
         [[ -n "$path" ]] && candidates+=("$path")
-    done < <(fallback_platform_paths)
+    done < <(printf '%s\n' "$paths" | select_platform_paths)
+    if ((${#candidates[@]} == 0)); then
+        while IFS= read -r path; do
+            [[ -n "$path" ]] && candidates+=("$path")
+        done < <(fallback_platform_paths)
+        warn "Список файлов версии не разобран, пробую стандартные имена RPM/DEB"
+    fi
 
-    path=""
-    url=""
+    extract="$DIST/platform-${PLATFORM_VER}"
+    rm -rf "$extract"
+    mkdir -p "$extract"
     for c in "${candidates[@]}"; do
         [[ "$seen" == *"|$c|"* ]] && continue
         seen+="$c|"
         url="$(resolve_download_url "$PLATFORM_NICK" "$PLATFORM_VER" "$c")"
-        if [[ -n "$url" ]]; then
-            path="$c"
-            break
+        if [[ -z "$url" ]]; then
+            log "Нет ссылки на $c"
+            continue
         fi
-        log "Нет ссылки на $c"
-        url=""
+        log "Архив платформы: $c"
+        dest="$DIST/platform-$(basename "${c//\\//}")"
+        if [[ -s "$dest" ]]; then
+            log "Уже скачан: $dest"
+        elif ! download_file "$url" "$dest"; then
+            fail "Не удалось скачать $dest"
+            continue
+        else
+            ok "Скачан архив платформы: $dest"
+        fi
+        if archive_extract "$dest" "$extract" >>"$LOG" 2>&1; then
+            downloaded=1
+        else
+            fail "Не удалось распаковать $dest"
+        fi
     done
-    if [[ -z "$url" ]]; then
-        fail "Нет ссылки на архив платформы $PLATFORM_VER (проверьте версию и подписку ИТС)"
+    if (( downloaded == 0 )); then
+        fail "Нет скачанных архивов платформы $PLATFORM_VER (проверьте версию и подписку ИТС)"
         printf '%s\n' "$paths" >>"$LOG"
         return 1
     fi
-    log "Архив платформы: $path"
-    dest="$DIST/platform-$(basename "${path//\\//}")"
-    if [[ -s "$dest" ]]; then
-        log "Уже скачан: $dest"
-    elif ! download_file "$url" "$dest"; then
-        fail "Не удалось скачать платформу в $dest"
-        return 1
-    else
-        ok "Скачана платформа: $dest"
-    fi
-    extract="$DIST/platform-${PLATFORM_VER}"
-    rm -rf "$extract"
-    if ! archive_extract "$dest" "$extract" >>"$LOG" 2>&1; then
-        fail "Не удалось распаковать $dest"
-        return 1
-    fi
     if ! find "$extract" -type f -name 'setup*.run' | grep -q .; then
-        log "setup.run на первом уровне нет, распаковываю вложенные архивы"
         local inner
         while IFS= read -r inner; do
             archive_extract "$inner" "$extract" >>"$LOG" 2>&1 || true
         done < <(find "$extract" -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' \))
     fi
-    install_platform_run "$extract"
+    if find "$extract" -type f -name 'setup*.run' | grep -q .; then
+        install_platform_run "$extract"
+        return $?
+    fi
+    if find "$extract" -type f -name '*.rpm' | grep -q .; then
+        install_platform_rpms "$extract"
+        return $?
+    fi
+    if find "$extract" -type f -name '*.deb' | grep -q .; then
+        if [[ "$(platform_pkg_kind)" == "rpm" ]]; then
+            fail "Скачаны только deb-пакеты. На ALT нужен архив rpm64, эти deb не ставятся"
+            find "$extract" -type f -name '*.deb' -printf '  %f\n' >>"$LOG"
+            return 1
+        fi
+        if command -v dpkg >/dev/null 2>&1; then
+            if dpkg -i "$extract"/*.deb >>"$LOG" 2>&1; then
+                ok "Платформа $PLATFORM_VER установлена из deb"
+                return 0
+            fi
+        fi
+    fi
+    fail "В архиве платформы нет ни setup.run, ни rpm"
+    find "$extract" -maxdepth 2 -type f -printf '  %f\n' >>"$LOG"
+    return 1
 }
 
 ensure_alt_pkg() {
@@ -832,10 +991,13 @@ install_upp_templates() {
         return 1
     fi
 
-    if [[ "$UPP_KIND" == "update" ]]; then
+    if [[ "$UPP_KIND" == "update" ]] && ! find "$extract" -type f -iname '1cv8.efd' | grep -q .; then
         ok "Обновление УПП распаковано в $extract (в базу не загружалось)"
-        warn "Файл cfu применяется к уже существующей базе отдельно, этот скрипт его не загружает"
+        warn "Файла шаблона 1cv8.efd нет, только обновление. В существующую базу этот скрипт его не загружает"
         return 0
+    fi
+    if [[ "$UPP_KIND" == "update" ]]; then
+        warn "Архив назван обновлением, но внутри есть шаблон 1cv8.efd — регистрирую его"
     fi
 
     local run
