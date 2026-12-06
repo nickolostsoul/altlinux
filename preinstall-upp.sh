@@ -1074,6 +1074,83 @@ create_filebase() {
     ok "Файловая база УПП: $FILEBASE"
 }
 
+user_desktop_dir() {
+    # $1 — домашний каталог. Печатает путь рабочего стола.
+    local home="$1" conf="$1/.config/user-dirs.dirs" line dir
+    if [[ -f "$conf" ]]; then
+        line="$(grep -E '^XDG_DESKTOP_DIR=' "$conf" | head -n1 || true)"
+        dir="${line#XDG_DESKTOP_DIR=}"
+        dir="${dir%\"}"
+        dir="${dir#\"}"
+        dir="${dir//\$HOME/$home}"
+        if [[ -n "$dir" ]]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    fi
+    if [[ -d "$home/Desktop" && ! -d "$home/Рабочий стол" ]]; then
+        printf '%s' "$home/Desktop"
+    else
+        printf '%s' "$home/Рабочий стол"
+    fi
+}
+
+install_desktop_shortcuts() {
+    # Ярлыки 1С на столе каждого пользователя и в /etc/skel для новых учётных записей.
+    log "---- Ярлыки 1С на рабочих столах"
+    shopt -s nullglob
+    local -a sources=()
+    local f
+    [[ -f /usr/share/applications/1cestart.desktop ]] && sources+=("/usr/share/applications/1cestart.desktop")
+    for f in /usr/share/applications/1cv8-*.desktop; do
+        sources+=("$f")
+    done
+    for f in /usr/share/applications/1cv8c-*.desktop; do
+        sources+=("$f")
+    done
+    shopt -u nullglob
+    if ((${#sources[@]} == 0)); then
+        warn "Файлы запуска 1С в меню не найдены, ярлыки на столе не созданы"
+        return 0
+    fi
+
+    local user uid home shell dest owner n=0
+    local -a homes=()
+    while IFS=: read -r user _ uid _ _ home shell; do
+        [[ "$uid" =~ ^[0-9]+$ ]] || continue
+        (( uid == 0 || uid >= 500 )) || continue
+        case "$shell" in
+            */nologin|*/false) continue ;;
+        esac
+        [[ -d "$home" && "$home" != "/" ]] || continue
+        homes+=("$home")
+    done < /etc/passwd
+
+    for home in /etc/skel "${homes[@]}"; do
+        if [[ "$home" == /etc/skel ]]; then
+            dest="/etc/skel/Рабочий стол"
+            owner=""
+        else
+            dest="$(user_desktop_dir "$home")"
+            owner="$(stat -c '%U:%G' "$home" 2>/dev/null || true)"
+        fi
+        install -d -m 755 "$dest"
+        for f in "${sources[@]}"; do
+            cp -a "$f" "$dest/$(basename "$f")"
+            chmod 755 "$dest/$(basename "$f")"
+            if [[ -n "$owner" ]]; then
+                chown "$owner" "$dest/$(basename "$f")" || true
+            fi
+        done
+        if [[ -n "$owner" ]]; then
+            chown "$owner" "$dest" || true
+        fi
+        n=$((n + 1))
+        log "Ярлыки 1С: $dest"
+    done
+    ok "Ярлыки 1С (Предприятие, толстый и тонкий клиент) на рабочих столах: $n каталогов, включая новых пользователей"
+}
+
 print_report() {
     prompt_line ""
     prompt_line "==================== ОТЧЁТ ===================="
@@ -1195,6 +1272,8 @@ main() {
     else
         fail "Скачивание платформы и УПП пропущено: нет входа на releases.1c.ru"
     fi
+
+    install_desktop_shortcuts || true
 
     print_report
     confirm_reboot
